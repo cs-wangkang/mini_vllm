@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from .tokenizer import SimpleTokenizer
-from .kv_cache import KVCacheManager
+from .kv_cache import create_cache_manager
 from .model import TinyTransformerLM
 from .scheduler import Scheduler
 from . import config
@@ -20,13 +20,14 @@ app = FastAPI(title="mini_vllm")
 
 # 全局组件
 tokenizer = SimpleTokenizer()
-cache = KVCacheManager(
+cache = create_cache_manager(
     num_layers=config.NUM_LAYERS,
     num_heads=config.NUM_HEADS,
     head_dim=config.HEAD_DIM,
     page_size=config.PAGE_SIZE,
     device=config.DEVICE,
 )
+print(f"[server] Using attention mode: {config.ATTENTION_MODE}")
 model = TinyTransformerLM(device=config.DEVICE)
 scheduler = Scheduler(
     model=model,

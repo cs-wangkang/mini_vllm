@@ -7,3 +7,6 @@ VOCAB_SIZE = 130          # 简易字符集 + 特殊符号
 MAX_BATCH_SIZE = 8
 DEVICE = "cuda"           # 若无 CUDA 可改为 "cpu"
 
+# Attention模式: "no_cache", "cache_no_paged", "cache_paged"
+ATTENTION_MODE = "cache_paged"  # 默认使用paged attention
+

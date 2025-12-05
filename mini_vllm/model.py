@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .kv_cache import KVCacheManager
+from .kv_cache import KVCacheManager, NoCacheManager, SimpleKVCacheManager
 from . import config
 
 
@@ -89,21 +89,74 @@ class TinyTransformerLM(nn.Module):
         self,
         token_id: int,
         req_id: str,
-        cache: KVCacheManager,
+        cache: KVCacheManager | SimpleKVCacheManager | NoCacheManager,
+        token_history: list[int] | None = None,
     ) -> int:
         """
-        单 token 前向，使用并更新 KV cache。
+        单 token 前向，根据模式使用或更新 KV cache。
         
         注意：这是一个随机初始化的演示模型，输出是随机的。
         要获得有意义的输出，需要加载预训练的模型权重。
         """
-        x = self.embed(
-            torch.tensor([[token_id]], device=self.device, dtype=torch.long)
-        )  # [1,1,hidden]
+        mode = config.ATTENTION_MODE
+        
+        if mode == "no_cache":
+            # 非kv cache模式：重新计算所有历史token的attention
+            if token_history is None:
+                token_history = []
+            all_tokens = token_history + [token_id]
+            # 将所有token一起embed
+            token_tensor = torch.tensor([all_tokens], device=self.device, dtype=torch.long)
+            x = self.embed(token_tensor)  # [1, T, hidden]
+            
+            # 对每个token位置计算attention（需要重新计算所有K/V）
+            # 这里我们使用一个简化的方法：对当前token计算attention，但需要所有历史token
+            # 实际上应该对每个位置都计算，但为了效率，我们只对最后一个token计算
+            # 但需要包含所有历史token的K/V
+            
+            # 计算所有token的K/V
+            x_norm = self.block.ln1(x)  # [1, T, hidden]
+            qkv = self.block.qkv(x_norm)  # [1, T, hidden*3]
+            q, k, v = torch.chunk(qkv, 3, dim=-1)
+            q = self.block._split_heads(q)  # [1, T, h, d]
+            k = self.block._split_heads(k)  # [1, T, h, d]
+            v = self.block._split_heads(v)  # [1, T, h, d]
+            
+            # 只对最后一个token计算attention（当前token）
+            q_cur = q[:, -1:, :]  # [1, 1, h, d]
+            k_all = k  # [1, T, h, d]
+            v_all = v  # [1, T, h, d]
+            
+            # 计算attention scores
+            attn_scores = torch.einsum("bthd,bThd->bhtT", q_cur, k_all) / (self.block.head_dim**0.5)
+            # 应用causal mask: 当前token（位置T-1）应该能看到位置0到T-1的所有token
+            # attn_scores形状: [1, h, 1, T]
+            # 对于最后一个token，它应该能看到所有位置（包括自己），所以不需要mask
+            # 但为了代码一致性和正确性，我们仍然应用causal mask
+            T = k_all.shape[1]
+            num_heads = q_cur.shape[2]
+            # 创建causal mask: 下三角矩阵（包括对角线），这样最后一个token能看到所有位置
+            # 实际上对于最后一个token，所有位置都是可见的，所以mask全为0
+            causal_mask = torch.zeros((1, num_heads, 1, T), device=self.device)
+            attn = F.softmax(attn_scores + causal_mask, dim=-1)
+            ctx = torch.einsum("bhtT,bThd->bthd", attn, v_all)
+            ctx = ctx.contiguous().view(1, 1, -1)
+            attn_out = self.block.proj(ctx)
+            
+            # 只取最后一个token的hidden state
+            hidden_cur = x[:, -1:, :] + attn_out
+            hidden_cur = hidden_cur + self.block.ff(self.block.ln2(hidden_cur))
+            hidden = hidden_cur
+            
+        else:
+            # kv cache模式（paged或非paged）
+            x = self.embed(
+                torch.tensor([[token_id]], device=self.device, dtype=torch.long)
+            )  # [1,1,hidden]
 
-        past_k, past_v = cache.get_kv(req_id, layer=0)
-        hidden, new_k, new_v = self.block(x, past_k, past_v)
-        cache.append(req_id, layer=0, k=new_k, v=new_v)
+            past_k, past_v = cache.get_kv(req_id, layer=0)
+            hidden, new_k, new_v = self.block(x, past_k, past_v)
+            cache.append(req_id, layer=0, k=new_k, v=new_v)
 
         logits = self.head(self.ln_f(hidden))[:, -1, :]  # [1, vocab]
         next_token = int(torch.argmax(logits, dim=-1).item())

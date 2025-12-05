@@ -7,7 +7,7 @@ from typing import Deque, Dict, List, Optional
 from collections import deque
 
 from .tokenizer import SimpleTokenizer
-from .kv_cache import KVCacheManager
+from .kv_cache import KVCacheManager, NoCacheManager, SimpleKVCacheManager, create_cache_manager
 from .model import TinyTransformerLM
 from . import config
 
@@ -64,7 +64,7 @@ class Scheduler:
         self,
         model: TinyTransformerLM,
         tokenizer: SimpleTokenizer,
-        cache: KVCacheManager,
+        cache: KVCacheManager | SimpleKVCacheManager | NoCacheManager,
         max_batch_size: int = config.MAX_BATCH_SIZE,
     ):
         self.model = model
@@ -123,11 +123,19 @@ class Scheduler:
 
             token_in = state.next_input()
             # 将同步的模型推理放到线程池中执行，避免阻塞事件循环
+            # 对于no_cache模式，需要传递token历史（不包括当前token_in）
+            token_history = None
+            if isinstance(self.cache, NoCacheManager):
+                # token_history应该包含已处理的token（position之前的token）
+                # 因为generate_token会将token_in添加到token_history中
+                token_history = state.prompt_tokens[:state.position] + state.generated
+            
             next_token = await asyncio.to_thread(
                 self.model.generate_token,
                 token_id=token_in,
                 req_id=state.req_id,
                 cache=self.cache,
+                token_history=token_history,
             )
             state.record(next_token)
 
